@@ -1,0 +1,17 @@
+.DS_Store
+.env
+backend/.env
+.venv/
+*.egg-info/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.pyc
+*.tsbuildinfo
+app.db
+out/
+node_modules/
+.next/
+logs/
+/package-lock.json
+ai_usage/raw/
