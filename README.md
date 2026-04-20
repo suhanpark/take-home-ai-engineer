@@ -1,283 +1,419 @@
-# Take-Home Assignment: AI Claims Processing Agent
+# Claims Copilot
 
-## Overview
+Adjuster-facing claims workspace for the Jaseci Labs AI Engineer take-home.
 
-Build an AI agent that processes insurance claims — reading documents, pulling out key info, checking that everything adds up, and figuring out what to do next.
+The app ingests the five seeded claim folders, extracts and validates key claim data, decides a claim status, generates structured output artifacts, and exposes an interactive UI for reviewing each claim and chatting about it.
 
-We're not looking for a perfect system. We want to see how you think about the problem: how you break it down, what tools you build, and how your agent handles the messy stuff.
+## What it does
 
----
+- Reads each claim folder from `claims/CLM-00X`
+- Extracts text from PDFs and images
+- Classifies documents and detects duplicates / revisions
+- Pulls claim fields such as VIN, date of loss, payout, loan balance, and monthly payment when available
+- Validates and reconciles conflicting values
+- Assigns `complete`, `incomplete`, or `needs_review`
+- Writes `out/CLM-00X.json` and `out/priority.json`
+- Provides a Next.js UI with a claim sidebar, source-file viewer, pending email card, and model-backed claim chat
 
-## Business Context
+## Current claim outcomes
 
-A customer files a total-loss vehicle insurance claim and submits a bunch of documents. These come in as PDFs, scanned images, and sometimes plain text. The quality varies. Your agent needs to:
+| Claim | Expected current state | Current pipeline output |
+| --- | --- | --- |
+| `CLM-001` | `complete` | `complete` |
+| `CLM-002` | `incomplete` | `incomplete` |
+| `CLM-003` | `needs_review` | `needs_review` |
+| `CLM-004` | `needs_review` | `needs_review` |
+| `CLM-005` | `incomplete` before reply | `incomplete` before reply |
 
-- Pull out the important fields from each document
-- Check that everything is there and makes sense
-- Figure out the next step
-- Write a message to the customer if something's missing
+`CLM-005` is intended to move to `needs_review` after reply incorporation. The current UI supports reply incorporation, but that post-reply state still needs stronger test coverage and artifact verification.
 
-You don't need to know anything about insurance. All the rules are below.
+## Thought process
 
----
+### 1. Start with deterministic claim state, not chat
 
-## Input Data
+The first priority was to make claim processing reproducible. That meant:
 
-You get **5 claims** (`CLM-001` through `CLM-005`). Each claim folder has a mix of:
+- ingest every file in a claim folder
+- extract text reliably
+- classify documents
+- validate fields
+- persist the result
 
-- **PDFs** (clean, machine-readable)
-- **Scanned images** (noisy, slightly rotated — like something that went through an actual scanner)
-- **Text files** (customer emails)
----
+Why: if the base claim state is unstable, an agent chat layer only hides errors behind fluent text.
 
-## Requirements
+### 2. Separate perception from claim reasoning
 
-### 1. Document Intake
+Perception and reasoning are different problems:
 
-Your agent should:
+- PDFs use `docling` first, then `pdfplumber`, then `pdftotext`
+- images use a VLM path first and OCR fallback second
+- claim status is decided from normalized database state, not directly from raw model output
 
-- Take a claim folder as input
-- Analyze and process each document. 
+Why: document extraction is noisy; decisions should be made from normalized evidence.
 
-#### Required Document Types
+### 3. Persist everything needed for inspection
 
-A complete claim needs:
+The project stores claims, documents, extracted fields, customer emails, and chat messages in SQLite.
 
-- **Police Report**
-- **Finance Agreement**
-- **Settlement Breakdown**
+Why: persistence makes the UI fast to reload, makes debugging possible, and provides a stable state for `out/*.json`.
 
-Anything else is extra. Your agent should still look at it, but shouldn't require it.
+### 4. Keep tools narrow and conditional
 
----
+The backend uses focused tools:
 
-### 2. Field Extraction
+- extraction tools for PDFs and images
+- classification, hashing, revision, and validation tools
+- retrieval tools for chat context
 
-Pull out these fields when they're available:
+Why: narrow tools are easier to test, easier to log, and easier to reason about than one large opaque agent step.
 
-| Field | Validation Rule |
-|-------|----------------|
-| VIN | Exactly 17 alphanumeric characters |
-| Date of Loss | Valid date |
-| Insurance Payout | Numeric |
-| Outstanding Loan Balance | Numeric |
+### 5. Use the model for final wording, not for raw claim truth
 
-For each field, report a **confidence level** (high / medium / low) and a short reason when it's not high.
----
+The current chat path gathers live claim context and tool outputs, then uses a real model to write the final answer.
 
-### 3. Validation
+Why: the model is better used for explanation and customer-safe wording than for silently inventing canonical claim state.
 
-#### Cross-Document Consistency
+### 6. Surface the workflow visually
 
-When the same field shows up in multiple documents, the values should match. If they don't:
+The UI intentionally shows:
 
-- Flag it and report which documents disagree
-- If possible, provide educated guess on the correct value.
+- separate claims navigation
+- source files
+- pending customer replies
+- recent tool activity
+- claim facts and issues
 
+Why: this is an adjuster workflow, not a pure chatbot demo.
 
-#### Duplicate Documents
+## How it is implemented
 
-The agent should be able to handle duplicate documents.
+## Backend
 
----
+### Core processing flow
 
-### 4. Decision Making
+The main claim pipeline lives in [backend/agent/orchestrator.py](/Users/suhanpark/Desktop/Projects/take-home-ai-engineer/backend/agent/orchestrator.py).
 
-Your agent should decide the claim status:
+High-level flow:
 
-| Status | When |
-|--------|------|
-| `complete` | Everything's there, valid, and consistent |
-| `incomplete` | Missing documents or fields |
-| `needs_review` | Data conflicts, low-confidence extractions, or things that can't be resolved automatically |
+1. Read one claim folder
+2. Reset persisted rows for that claim
+3. Extract text from each file
+4. Classify each document
+5. Detect duplicates and revised versions
+6. Extract candidate fields
+7. Validate and reconcile field winners
+8. Compute issues and missing required docs
+9. Persist the final snapshot
 
----
+Why this shape: it keeps document handling, extraction, validation, and final status computation in a single inspectable path.
 
-### 5. Multi-Turn Processing
+### Data model
 
-Some claims include a **customer reply** (a text file) that responds to a previous request for information. Your agent should:
+The persistence layer is in [backend/db.py](/Users/suhanpark/Desktop/Projects/take-home-ai-engineer/backend/db.py).
 
-- Process the original documents first
-- Figure out what's missing
-- Then read the customer reply
-- Re-evaluate the claim with the new info
+Main tables:
 
-The reply might only partially answer the question. Don't assume it fixes everything.
+- `Claim`
+- `Document`
+- `CustomerEmail`
+- `ExtractedField`
+- `ChatMessage`
 
----
+Why SQLite + SQLModel:
 
-### 6. Interactive Mode (Highly Encouraged)
+- zero-setup local demo database
+- typed models
+- easy to inspect manually during debugging
 
-The customer reply text files simulate what would really be a live conversation. Instead of processing static files, consider making your system interactive — a CLI chat, a simple web UI, whatever you prefer — where a user can play the role of the customer and talk to the agent in real time.
+### API
 
-This is how a system like this would actually work in production, and building it will surface design problems that a batch processor won't.
+The API is in [backend/main.py](/Users/suhanpark/Desktop/Projects/take-home-ai-engineer/backend/main.py).
 
----
+Important endpoints:
 
-### 7. Tool Design (Core Requirement)
+- `GET /healthz`
+- `GET /claims`
+- `GET /claims/{claim_id}`
+- `POST /claims/{claim_id}/activate`
+- `POST /claims/{claim_id}/messages`
+- `POST /claims/{claim_id}/incorporate-email`
+- `GET /claims/{claim_id}/output`
+- `GET /priority`
+- `GET /claims/{claim_id}/files`
 
-Your agent needs to use tools, but **we're not telling you which ones to build**.
+### Output generation
 
-You decide:
+Structured artifacts are built in [backend/output.py](/Users/suhanpark/Desktop/Projects/take-home-ai-engineer/backend/output.py) and batch-written by [scripts/seed.py](/Users/suhanpark/Desktop/Projects/take-home-ai-engineer/scripts/seed.py).
 
-- What tools make sense
-- How they're wired up to the agent
-- When the agent should call them vs. just handle things directly
+Generated files:
 
-The important thing is that tool usage is **conditional** — the agent decides at runtime, not a hardcoded sequence.
+- `out/CLM-001.json` through `out/CLM-005.json`
+- `out/priority.json`
 
-In your README, cover:
+These satisfy the README section 9 structure at the top level:
 
-- What tools you built and why
-- How the agent decides when to use them
-- What you thought about building but didn't
+- `claim_id`
+- `status`
+- `extracted_fields`
+- `documents`
+- `issues`
+- `next_action`
+- `tools_used`
 
----
+### Chat
 
-### 8. Claim Prioritization
+The chat stream is in [backend/streaming.py](/Users/suhanpark/Desktop/Projects/take-home-ai-engineer/backend/streaming.py).
 
-After processing all 5 claims, output a **recommended processing order** — which ones to finalize first and why.
+Current chat behavior:
 
-There's no single right answer here. We just want to see your reasoning.
+- retrieves live claim context and transcript history
+- retrieves optional supporting tool results when the question implies them
+- calls LiteLLM for the final assistant response
+- strips hidden `<think>` output before persisting or displaying it
+- logs request ids, tool activity, model choice, and timing
 
----
+Model selection is in [backend/chat_llm.py](/Users/suhanpark/Desktop/Projects/take-home-ai-engineer/backend/chat_llm.py).
 
-### 9. Output Format
+Current default:
 
-For each claim, return structured output. An example can be as follows. Again, this is just an example. Feel free to create your own format as it fits your design
+- primary: `huggingface/Qwen/Qwen2.5-72B-Instruct`
+- no fallback unless explicitly configured
 
-```json
-{
-  "claim_id": "CLM-001",
-  "status": "complete | incomplete | needs_review",
-  "extracted_fields": {
-    "vin": {
-      "value": "1HGCM82633A004352",
-      "confidence": "high",
-      "source": "police_report.pdf",
-      "reason": null
-    },
-    "date_of_loss": { "..." : "..." },
-    "insurance_payout": { "..." : "..." },
-    "loan_balance": { "..." : "..." }
-  },
-  "documents": {
-    "identified": [
-      {"file": "police_report.pdf", "type": "police_report"},
-      {"file": "adjuster_note.png", "type": "unknown — handwritten note"}
-    ],
-    "missing": ["finance_agreement"],
-    "duplicates": []
-  },
-  "issues": [
-    {
-      "type": "inconsistency | missing | invalid | low_confidence",
-      "description": "VIN mismatch between police report and finance agreement",
-      "details": "police_report: 2T1BURHE5JC034127, finance_agreement: 2T1BURHE5JC034182"
-    }
-  ],
-  "next_action": {
-    "type": "finalize | message_customer | escalate",
-    "message": "..."
-  },
-  "tools_used": [
-    {"tool": "vin_validator", "input": "1HGCM82633A004352", "result": "valid"}
-  ]
-}
+Why no implicit fallback: silent provider switching made debugging and user expectations worse.
+
+## Frontend
+
+The frontend is a Next.js app in `frontend/`.
+
+Main pieces:
+
+- [frontend/app/claims/page.tsx](/Users/suhanpark/Desktop/Projects/take-home-ai-engineer/frontend/app/claims/page.tsx)
+- [frontend/app/claims/[id]/page.tsx](/Users/suhanpark/Desktop/Projects/take-home-ai-engineer/frontend/app/claims/%5Bid%5D/page.tsx)
+- [frontend/components/ClaimSidebar.tsx](/Users/suhanpark/Desktop/Projects/take-home-ai-engineer/frontend/components/ClaimSidebar.tsx)
+- [frontend/components/ChatPane.tsx](/Users/suhanpark/Desktop/Projects/take-home-ai-engineer/frontend/components/ChatPane.tsx)
+- [frontend/components/EmailCard.tsx](/Users/suhanpark/Desktop/Projects/take-home-ai-engineer/frontend/components/EmailCard.tsx)
+- [frontend/components/ThinkingIndicator.tsx](/Users/suhanpark/Desktop/Projects/take-home-ai-engineer/frontend/components/ThinkingIndicator.tsx)
+
+UI behavior:
+
+- cold start shows a global loading overlay while backend warmup runs
+- claims list and chat transcript scroll independently
+- source files can be opened from a top-right `Files` button
+- pending customer replies can be incorporated directly from the email card
+- SSE token streaming updates the assistant bubble incrementally
+
+## Tool design
+
+Key tools and why they exist:
+
+- `backend/tools/pdf_extract.py`
+  Why: PDFs need a layered fallback path because quality varies
+- `backend/tools/vision.py`
+  Why: scanned PNGs need a different perception stack than PDFs
+- `backend/tools/classify.py`
+  Why: downstream validation depends on knowing what kind of document was uploaded
+- `backend/tools/hashing.py`
+  Why: duplicate documents should be detected deterministically
+- `backend/tools/revision.py`
+  Why: revised settlements should not be treated as independent equal sources
+- `backend/tools/validators.py`
+  Why: VIN/date/money validation should be explicit and testable
+- `backend/agent/chat_tools.py`
+  Why: chat should retrieve claim facts from a stable API-facing layer rather than parse raw DB rows ad hoc
+
+What I considered but did not finish:
+
+- full Jac/byLLM runtime instead of the current Python-first orchestrator
+- stronger provider validation in `scripts/validate_stack.py`
+- integration tests for each claim
+- auto-loading `.env` instead of requiring environment export in the shell
+
+## Setup
+
+### Prerequisites
+
+- Python 3.11+
+- `uv`
+- Node.js 20+
+- `npm`
+
+Helpful local binaries for better extraction fallback quality:
+
+- `tesseract`
+- `pdftotext`
+
+### 1. Install backend dependencies
+
+```bash
+cd /Users/suhanpark/Desktop/Projects/take-home-ai-engineer/backend
+uv sync --extra dev --extra perception
 ```
 
-After all claims, include a prioritization:
+### 2. Install frontend dependencies
 
-```json
-{
-  "processing_order": [
-    {"claim_id": "CLM-001", "reason": "All documents present and valid — ready to finalize"},
-    {"claim_id": "CLM-002", "reason": "..."}
-  ]
-}
+```bash
+cd /Users/suhanpark/Desktop/Projects/take-home-ai-engineer/frontend
+npm install
 ```
 
----
+### 3. Configure environment variables
 
-## Customer Communication
+Use [backend/.env.example](/Users/suhanpark/Desktop/Projects/take-home-ai-engineer/backend/.env.example) as the reference file.
 
-When something's missing or doesn't add up, your agent should write a message to the customer. Design the response style as you see fit.
+Minimum required for model-backed chat:
 
----
+- `HF_TOKEN`
 
-## Technical Guidelines
+Optional:
 
-- Python for backend (required)
-- Any frameworks or libraries
-- AI coding tools are fair game — ChatGPT, Claude, Copilot, Cursor, whatever you use. See below for what we'd like you to include.
-- Any LLM provider for your agent (OpenAI, Anthropic, open-source, etc.). **Using open-source models will be a PLUS.**
+- `GROQ_API_KEY`
+- `BYLLM_TEXT_FALLBACK` or `BYLLM_FALLBACK_MODEL` if you intentionally want a fallback provider
 
-### Show Your Work with AI Tools
+Current backend runtime does not auto-load `.env`, so export the variables in your shell before launching:
 
-We assume you'll use AI assistants for parts of this. That's fine and expected.
+```bash
+cd /Users/suhanpark/Desktop/Projects/take-home-ai-engineer
+set -a
+source backend/.env
+set +a
+```
 
-Include an `ai_usage/` folder with your AI chat logs. Most tools make this easy:
+## Run
 
-- **ChatGPT**: Hit the share button, drop the link in a `links.md` file
-- **Claude.ai**: Export or copy the conversation
-- **Claude Code**: Copy the session transcript
-- **Cursor / Windsurf**: Copy your composer/chat history
-- **Anything else**: Screenshots or copy-paste work, only if it makes sense and doesn't add a ton of overhead.
+### Start the backend
 
-Don't worry about capturing every interaction with the AI. We mainly want to see your back-and-forth on the bigger decisions — how you broke down the problem, what you asked for help with, how you pushed back when something wasn't right.
+From the repo root:
 
-We're not checking whether you used AI. We're looking at *how* you used it. Asking good questions, spotting bad suggestions, and knowing when to override the output — that's a real skill and one we care about for this role.
+```bash
+cd /Users/suhanpark/Desktop/Projects/take-home-ai-engineer
+uv run --project backend uvicorn backend.main:app --reload
+```
 
----
+Notes:
 
-## Jaseci / Jac / byLLM (Optional Bonus)
+- startup triggers backend warmup
+- warmup rebuilds the seeded claims and rewrites `out/*.json`
+- the first startup can take a while because perception is the expensive part
 
-If you're interested, try building this (or part of it) with the **Jac programming language**, **byLLM**, or the **Jaseci ecosystem**. Not required. See [jaseci.org](https://www.jaseci.org/) and [byllm.ai](https://byllm.jaseci.org/)
+### Start the frontend
 
----
+In a second terminal:
 
-## Time
+```bash
+cd /Users/suhanpark/Desktop/Projects/take-home-ai-engineer/frontend
+npm run dev
+```
 
-Aim for **2–4 hours**. Don't over-engineer it. A clean, simple system that makes good decisions beats a complicated one that tries to handle everything.
+Then open:
 
-If you run out of time, write up what you'd do next in the README. How you think about the problem matters as much as what you ship.
+- [http://localhost:3000](http://localhost:3000)
 
----
+## Useful commands
 
-## What to Submit
+Regenerate all outputs:
 
-1. **Source code** (GitHub repo or zip)
-2. **README** covering:
-   - Your approach and architecture
-   - Key decisions and tradeoffs
-   - Tool design rationale
-   - What you'd do with more time
-3. **Example output** for at least 2 claims
-4. **`ai_usage/`** folder with your AI chat logs
+```bash
+cd /Users/suhanpark/Desktop/Projects/take-home-ai-engineer
+uv run --project backend python scripts/seed.py
+```
 
----
+Run backend unit tests:
 
-## How We Evaluate
+```bash
+cd /Users/suhanpark/Desktop/Projects/take-home-ai-engineer
+uv run --project backend pytest backend/tests/unit
+```
 
-**Baseline** — The system works. It processes the clean cases correctly, produces structured output, and uses tools in a way that makes sense.
+Run frontend typecheck:
 
-**Strong** — The system handles the messy cases too, not just the clean ones. The code reads well, the tools have clear boundaries, and the README shows someone who thought about the problem before writing code.
+```bash
+cd /Users/suhanpark/Desktop/Projects/take-home-ai-engineer/frontend
+npm run typecheck
+```
 
-**Exceptional** — The system feels like it could grow. It handles things it wasn't explicitly told to handle, the agent makes decisions we'd trust, and the candidate can clearly explain what they'd do differently at scale.
+Watch backend logs:
 
----
+```bash
+tail -f /Users/suhanpark/Desktop/Projects/take-home-ai-engineer/logs/backend.log
+```
 
-## What We Actually Care About
+## What still needs to be fixed or upgraded
 
-We want to see:
+- `scripts/validate_stack.py` is still a lightweight sanity check, not the full provider matrix planned in the project docs
+- There are no integration tests yet; only unit tests exist
+- `ai_usage/` still needs curated logs and a narrative summary
+- README section 9 output structure is satisfied, but post-reply artifact verification for `CLM-005` needs to be made explicit
+- The backend currently requires manually exporting env vars from `backend/.env`
+- The current chat prompt/context can be larger than necessary, which increases latency and rate-limit risk
+- The warmup path still does too much work at startup for a production-style experience
 
-- **How you break down a problem** — what becomes a tool, what stays in the agent, what gets skipped
-- **How you deal with messy input** — not everything is clean or complete
-- **What you build vs. what you skip** — and whether you can explain why
-- **How you write about your work** — the README matters
+## What would be needed to scale this and why
 
----
+### 1. Move claim processing off startup and into jobs
 
-## One More Thing
+Right now startup warmup processes all claims. At scale, ingestion should be queued and processed by workers.
 
-We'll do a **deep-dive conversation** about your submission. Be ready to walk through your design, talk about what you'd change at scale, and work through scenarios you didn't implement.
+Why: startup latency and synchronous rebuilds do not scale with claim volume.
+
+### 2. Use object storage and a real database
+
+Documents should live in object storage and claim state should move from SQLite to Postgres or equivalent.
+
+Why: concurrency, durability, and auditability requirements outgrow SQLite quickly.
+
+### 3. Add explicit provider control, retries, and budgets
+
+Chat and perception should have:
+
+- provider routing rules
+- rate-limit aware retries
+- token budgets
+- request tracing
+
+Why: model costs and rate limits become operational concerns, not just development issues.
+
+### 4. Reduce chat context size
+
+The chat layer should retrieve smaller targeted context slices rather than sending broad claim JSON and transcript history each time.
+
+Why: smaller prompts reduce latency, cost, and rate-limit pressure.
+
+### 5. Add claim-level integration tests and evals
+
+Each seeded claim should have an end-to-end test asserting:
+
+- status
+- key winning fields
+- issues
+- post-reply behavior where applicable
+
+Why: claim processing is a workflow problem, and workflow regressions are not caught well by unit tests alone.
+
+### 6. Add multi-user and audit controls
+
+For a real adjuster product, the system would need:
+
+- authentication
+- role-aware actions
+- immutable audit logs
+- explicit approval steps for state-changing actions
+
+Why: claims handling is operational and compliance-sensitive.
+
+## Summary
+
+This project is strongest where it is deterministic:
+
+- document intake
+- extraction fallbacks
+- validation
+- persistence
+- structured outputs
+
+The interactive layer is useful and now model-backed, but the next wave of work is around operational hardening:
+
+- provider validation
+- integration coverage
+- environment handling
+- startup performance
+- scale-ready architecture
